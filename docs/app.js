@@ -1,0 +1,114 @@
+'use strict';
+const $=id=>document.getElementById(id), W=1080,H=1708, P={x:220,y:410,w:640,h:800};
+const canvas=$('card'),ctx=canvas.getContext('2d');
+let photo=null, photoBlob=null, rotation=0, editId=null, cards=[], db=null, busy=false, loadingPhoto=false, photoToken=0;
+const logo=new Image();logo.src='logo.webp';
+const imageReady=img=>img.decode();
+const logoReady=imageReady(logo);
+function status(s,error=false){$('status').textContent=s;$('status').className=error?'error':'';}
+function values(){return {name:$('name').value.trim(),group:$('group').value.trim(),start:$('start').value,end:$('end').value};}
+function date(s){const a=s.split('-');return a.length===3?`${+a[2]}.${+a[1]}.${a[0]}`:'';}
+function study(v){return v.start&&v.end?`${date(v.start)}–${date(v.end)}`:'Opiskeluoikeuden kesto';}
+function fitText(text,y,size,maxWidth,maxLines=2,weight='600'){
+ let lines=[];
+ for(let s=size;s>=24;s--){ctx.font=`${weight} ${s}px Arial`;lines=[];let current='';
+ for(const word of text.split(/\s+/)){const trial=current?current+' '+word:word;if(ctx.measureText(trial).width<=maxWidth){current=trial;}else{if(current)lines.push(current);current=word;}}
+ if(current)lines.push(current);
+ if(lines.length<=maxLines&&lines.every(l=>ctx.measureText(l).width<=maxWidth)){lines.forEach((l,i)=>ctx.fillText(l,W/2,y+i*s*1.16));return;}}
+ // Fallback for exceptionally long unbroken text: scale to fit, never clip.
+ ctx.font=`${weight} 24px Arial`;ctx.fillText(text,W/2,y,maxWidth);
+}
+function rotatedPhoto(){if(!photo)return null;const c=document.createElement('canvas'),sw=photo.naturalWidth,sh=photo.naturalHeight;c.width=rotation%180?sh:sw;c.height=rotation%180?sw:sh;const x=c.getContext('2d');x.translate(c.width/2,c.height/2);x.rotate(rotation*Math.PI/180);x.drawImage(photo,-sw/2,-sh/2);return c;}
+let rotated=null;
+function cropGeometry(){const z=+$('zoom').value,s=Math.max(P.w/rotated.width,P.h/rotated.height)*z;return {dw:rotated.width*s,dh:rotated.height*s};}
+function draw(){const v=values();ctx.fillStyle='#fff';ctx.fillRect(0,0,W,H);if(logo.complete&&logo.naturalWidth)ctx.drawImage(logo,360,68,360,210);
+ ctx.textAlign='center';ctx.textBaseline='top';ctx.fillStyle='#080808';fitText('OPISKELIJAKORTTI',310,68,960,1,'700');
+ if(rotated){const {dw,dh}=cropGeometry();ctx.save();ctx.beginPath();ctx.rect(P.x,P.y,P.w,P.h);ctx.clip();ctx.drawImage(rotated,P.x-(dw-P.w)*+$('panX').value,P.y-(dh-P.h)*+$('panY').value,dw,dh);ctx.restore();}
+ else{ctx.fillStyle='#eef2f7';ctx.fillRect(P.x,P.y,P.w,P.h);ctx.fillStyle='#c2cede';ctx.beginPath();ctx.arc(W/2,710,100,0,Math.PI*2);ctx.fill();ctx.beginPath();ctx.ellipse(W/2,1040,190,170,0,Math.PI,Math.PI*2);ctx.fill();}
+ ctx.fillStyle='#080808';fitText(v.name||'Opiskelijan nimi',1240,66,960,2,'700');fitText(v.group||'Ryhmän nimi',1414,58,950,2,'500');fitText(study(v),1550,56,950,1,'500');}
+function valid(){if(loadingPhoto){status('Odota kuvan latautumista.',true);return false;}if(!$('form').reportValidity())return false;const v=values();if(!v.name||!v.group){status('Täytä opiskelijan nimi ja ryhmä.',true);return false;}if(v.end<v.start){status('Päättymispäivä ei voi olla ennen alkamispäivää.',true);return false;}if(!photo){status('Ota tai valitse opiskelijan kuva.',true);return false;}return true;}
+function dbAction(store,mode,fn){return new Promise((resolve,reject)=>{if(!db)return reject(new Error('Tallennus ei ole käytettävissä.'));const tx=db.transaction(store,mode);let req;try{req=fn(tx.objectStore(store));}catch(e){reject(e);return;}tx.oncomplete=()=>resolve(req?.result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('Tallennus keskeytyi.'));});}
+const prefs=()=>{if(db)dbAction('settings','readwrite',s=>s.put({id:'group',group:$('group').value,start:$('start').value,end:$('end').value})).catch(()=>status('Ryhmätietojen tallennus epäonnistui.',true));};
+function newStudent(){photoToken++;loadingPhoto=false;photo=rotated=photoBlob=null;rotation=0;editId=null;$('name').value='';$('camera').value='';$('photo').value='';$('zoom').value=1;$('panX').value=$('panY').value=.5;$('cropControls').hidden=true;$('save').textContent='Lisää kortti erään';canvas.style.touchAction='pan-y';draw();}
+$('new').onclick=()=>{if(photo||$('name').value){if(!confirm('Tyhjennetäänkö tämän opiskelijan nimi ja kuva? Ryhmän tiedot säilyvät.'))return;}newStudent();status('Valmis seuraavan opiskelijan tietoja varten.');$('name').focus();};
+async function readPhoto(file){if(!file)return;const token=++photoToken;loadingPhoto=true;status('Kuvaa ladataan…');let url;try{url=URL.createObjectURL(file);const img=new Image();img.src=url;await img.decode();const c=document.createElement('canvas'),scale=Math.min(1,2400/Math.max(img.naturalWidth,img.naturalHeight));c.width=Math.round(img.naturalWidth*scale);c.height=Math.round(img.naturalHeight*scale);c.getContext('2d').drawImage(img,0,0,c.width,c.height);const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',.95));const normalized=new Image();const local=URL.createObjectURL(blob);try{normalized.src=local;await normalized.decode();}finally{URL.revokeObjectURL(local);}if(token!==photoToken)return;photo=normalized;photoBlob=blob;rotation=0;rotated=rotatedPhoto();$('zoom').value=1;$('panX').value=$('panY').value=.5;$('cropControls').hidden=false;canvas.style.touchAction='none';draw();status('Kuva lisätty. Säädä tarvittaessa rajausta.');}catch(e){if(token===photoToken)status('Kuvaa ei voitu avata. Valitse JPEG-, PNG- tai WebP-kuva.',true);}finally{if(url)URL.revokeObjectURL(url);if(token===photoToken)loadingPhoto=false;}}
+for(const id of ['camera','photo'])$(id).onchange=e=>readPhoto(e.target.files[0]);
+for(const id of ['name','group','start','end','zoom','panX','panY'])$(id).oninput=()=>{draw();if(['group','start','end'].includes(id))prefs();};
+$('rotate').onclick=()=>{rotation=(rotation+90)%360;rotated=rotatedPhoto();$('panX').value=$('panY').value=.5;draw();};
+let drag=null;canvas.onpointerdown=e=>{if(!rotated)return;const b=canvas.getBoundingClientRect(),x=(e.clientX-b.left)*W/b.width,y=(e.clientY-b.top)*H/b.height;if(x<P.x||x>P.x+P.w||y<P.y||y>P.y+P.h)return;drag={x:e.clientX,y:e.clientY,px:+$('panX').value,py:+$('panY').value,scale:W/b.width};canvas.setPointerCapture(e.pointerId);};
+canvas.onpointermove=e=>{if(!drag)return;const {dw,dh}=cropGeometry();$('panX').value=dw>P.w?Math.max(0,Math.min(1,drag.px-(e.clientX-drag.x)*drag.scale/(dw-P.w))):.5;$('panY').value=dh>P.h?Math.max(0,Math.min(1,drag.py-(e.clientY-drag.y)*drag.scale/(dh-P.h))):.5;draw();};canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
+const crcTable=Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n>>>0;});
+function crc32(data){let c=0xffffffff;for(const b of data)c=crcTable[(c^b)&255]^(c>>>8);return (c^0xffffffff)>>>0;}
+function chunk(type,data){const out=new Uint8Array(data.length+12),dv=new DataView(out.buffer);dv.setUint32(0,data.length);out.set(new TextEncoder().encode(type),4);out.set(data,8);dv.setUint32(out.length-4,crc32(out.subarray(4,out.length-4)));return out;}
+async function png(){await logoReady;draw();return pngWithSize(canvas);}
+async function pngWithSize(surface){const blob=await new Promise(r=>surface.toBlob(r,'image/png'));if(!blob)throw new Error('Kuvan luonti epäonnistui.');const bytes=new Uint8Array(await blob.arrayBuffer()),phys=new Uint8Array(9),v=new DataView(phys.buffer);v.setUint32(0,20000);v.setUint32(4,20000);phys[8]=1;const parts=[bytes.slice(0,8)];let p=8;while(p<bytes.length){const len=new DataView(bytes.buffer).getUint32(p),type=new TextDecoder().decode(bytes.slice(p+4,p+8));if(type!=='pHYs')parts.push(bytes.slice(p,p+len+12));if(type==='IHDR')parts.push(chunk('pHYs',phys));p+=len+12;}return new Blob(parts,{type:'image/png'});}
+function filename(v,index=''){const clean=s=>s.normalize('NFKC').replace(/[^\p{L}\p{N}_-]+/gu,'_').replace(/^_+|_+$/g,'').slice(0,65)||'kortti';return `${index?index+'_':''}${clean(v.group)}_${clean(v.name)}.png`;}
+function download(blob,name){const a=document.createElement('a'),url=URL.createObjectURL(blob);a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}
+function locked(fn){return async(...args)=>{if(busy)return;busy=true;const controls=[...document.querySelectorAll('button,input')],disabled=controls.map(c=>c.disabled);controls.forEach(c=>c.disabled=true);try{await fn(...args);}catch(e){status(e.message||'Toiminto epäonnistui. Yritä uudelleen.',true);}finally{controls.forEach((c,i)=>c.disabled=disabled[i]);busy=false;$('zip').disabled=$('shareZip').disabled=$('clear').disabled=!cards.length;}};}
+$('download').onclick=()=>{if(!valid())return;locked(async()=>{download(await png(),filename(values()));status('PNG-kuva ladattu.');})();};
+$('form').onsubmit=e=>{e.preventDefault();if(!valid())return;locked(async()=>{const v=values(),existing=editId,record={...v,id:editId||crypto.randomUUID(),created:Date.now(),blob:await png(),photoBlob,rotation,zoom:$('zoom').value,panX:$('panX').value,panY:$('panY').value};await dbAction('cards','readwrite',s=>s.put(record));if(existing)cards=cards.filter(c=>c.id!==existing);cards.push(record);renderList();newStudent();status(existing?'Kortin muutokset tallennettu.':`${v.name}: kortti lisätty erään. Voit lisätä seuraavan opiskelijan.`);$('name').focus();})();};
+let thumbs=[];
+function renderList(){thumbs.forEach(URL.revokeObjectURL);thumbs=[];$('list').replaceChildren();$('count').textContent=cards.length;$('empty').hidden=!!cards.length;$('zip').disabled=$('shareZip').disabled=$('clear').disabled=!cards.length;for(const card of cards){const item=document.createElement('article');item.className='saved-card';const img=document.createElement('img'),url=URL.createObjectURL(card.blob);thumbs.push(url);img.src=url;img.alt='';const info=document.createElement('div');info.className='saved-info';const title=document.createElement('strong');title.textContent=card.name;const meta=document.createElement('p');meta.textContent=card.group;const dates=document.createElement('p');dates.textContent=study(card);info.append(title,meta,dates);for(const [label,action]of [['Muokkaa',()=>edit(card)],['PNG',()=>download(card.blob,filename(card))],['Poista',async()=>{if(!confirm(`Poistetaanko kortti: ${card.name}?`))return;await dbAction('cards','readwrite',s=>s.delete(card.id));cards=cards.filter(c=>c.id!==card.id);if(editId===card.id)newStudent();renderList();status('Kortti poistettu.');}]]){const btn=document.createElement('button');btn.className='quiet'+(label==='Poista'?' danger':'');btn.textContent=label;btn.onclick=locked(action);info.append(btn);}item.append(img,info);$('list').append(item);}}
+async function edit(card){if(photo||$('name').value){if(!confirm('Avataanko tallennettu kortti? Keskeneräiset opiskelijatiedot korvataan.'))return;}photoToken++;for(const id of ['name','group','start','end'])$(id).value=card[id];const img=new Image(),url=URL.createObjectURL(card.photoBlob);try{img.src=url;await img.decode();}finally{URL.revokeObjectURL(url);}photo=img;photoBlob=card.photoBlob;rotation=card.rotation;rotated=rotatedPhoto();for(const id of ['zoom','panX','panY'])$(id).value=card[id];editId=card.id;$('cropControls').hidden=false;$('save').textContent='Tallenna muutokset';canvas.style.touchAction='none';draw();prefs();status('Muokataan tallennettua korttia.');window.scrollTo({top:0,behavior:'smooth'});}
+function makeZip(files){const local=[],central=[];let offset=0;const enc=new TextEncoder();for(const file of files){const name=enc.encode(file.name),data=file.data,crc=crc32(data),h=new Uint8Array(30+name.length),d=new DataView(h.buffer);d.setUint32(0,0x04034b50,true);d.setUint16(4,20,true);d.setUint16(6,0x800,true);d.setUint16(12,0x21,true);d.setUint32(14,crc,true);d.setUint32(18,data.length,true);d.setUint32(22,data.length,true);d.setUint16(26,name.length,true);h.set(name,30);local.push(h,data);const c=new Uint8Array(46+name.length),v=new DataView(c.buffer);v.setUint32(0,0x02014b50,true);v.setUint16(4,20,true);v.setUint16(6,20,true);v.setUint16(8,0x800,true);v.setUint16(14,0x21,true);v.setUint32(16,crc,true);v.setUint32(20,data.length,true);v.setUint32(24,data.length,true);v.setUint16(28,name.length,true);v.setUint32(42,offset,true);c.set(name,46);central.push(c);offset+=h.length+data.length;}
+ const size=central.reduce((a,b)=>a+b.length,0),e=new Uint8Array(22),v=new DataView(e.buffer);v.setUint32(0,0x06054b50,true);v.setUint16(8,files.length,true);v.setUint16(10,files.length,true);v.setUint32(12,size,true);v.setUint32(16,offset,true);return new Blob([...local,...central,e],{type:'application/zip'});}
+// Crop the saved print image: this also supports cards saved before photo exports were added.
+async function portraitPng(card){
+ const img=new Image(),url=URL.createObjectURL(card.blob);
+ try{img.src=url;await img.decode();const c=document.createElement('canvas');c.width=P.w;c.height=P.h;
+ c.getContext('2d').drawImage(img,P.x,P.y,P.w,P.h,0,0,P.w,P.h);return await pngWithSize(c);
+ }finally{URL.revokeObjectURL(url);}
+}
+function portraitFilename(name,used){
+ let base=name.normalize('NFC').replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g,'_').trim().replace(/[. ]+$/g,'').slice(0,100).replace(/[. ]+$/g,'')||'Opiskelija';
+ if(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(base))base='_'+base;
+ let candidate=base+'.png',n=2;
+ while(used.has(candidate.toLocaleLowerCase('fi')))candidate=base+' ('+(n++)+').png';
+ used.add(candidate.toLocaleLowerCase('fi'));return candidate;
+}
+async function buildZipFile(){
+ if(!cards.length)throw new Error('Lisää ensin vähintään yksi kortti erään.');
+ const files=[],used=new Set();
+ for(let i=0;i<cards.length;i++){
+  const card=cards[i];
+  files.push({name:'Kortit/'+filename(card,String(i+1).padStart(3,'0')),data:new Uint8Array(await card.blob.arrayBuffer())});
+  files.push({name:'Kuvat/'+portraitFilename(card.name,used),data:new Uint8Array(await (await portraitPng(card)).arrayBuffer())});
+ }
+ files.push({name:'Tulostusohje.txt',data:new TextEncoder().encode(
+  'OPISKELIJAKORTTI\r\n\r\n'+
+  'Kortit/: valmiit opiskelijakortit, leveys 54 mm, korkeus 85,4 mm (pysty).\r\n'+
+  'Korttien PNG: 1080 x 1708 pikseliä, 508 ppi (20 000 pikseliä/metri).\r\n'+
+  'Kuvat/: opiskelijoiden valokuvat opiskelijan nimellä, 640 x 800 pikseliä, 32 x 40 mm, 508 ppi.\r\n'+
+  'Valokuvissa on täsmälleen sama rajaus ja kierto kuin tallennetuissa korteissa, ilman logoa ja tekstejä.\r\n'+
+  'Samannimisten opiskelijoiden kuvat erotetaan numerolla, esim. Maija Meikäläinen (2).png.\r\n'+
+  'Tiedostonimissä kielletyt merkit korvataan alaviivalla.\r\n\r\n'+
+  'Sijoita korttikuva koko kortin alueelle. Tarkista mitat ohjelmassa: kaikki ohjelmat eivät lue PNG-kuvan fyysisiä mittoja. Tee koetulostus ennen koko erää. Valkoinen pohja ulottuu kuvan reunoihin; harmaata reunusta tai pyöristettyjä kulmia ei ole tulostuskuvassa.\r\n')});
+ return new File([makeZip(files)],'Opiskelijakortit_'+new Date().toISOString().slice(0,10)+'.zip',{type:'application/zip'});
+}
+$('zip').onclick=locked(async()=>{status('ZIP-pakettia valmistellaan…');const file=await buildZipFile();download(file,file.name);status(`${cards.length} kortin ja valokuvan ZIP-paketti ladattu.`);});
+let preparedShare=null,sharing=false;
+function canShareZip(file){try{return !!(navigator.share&&navigator.canShare&&navigator.canShare({files:[file]}));}catch{return false;}}
+$('shareZip').onclick=locked(async()=>{
+ status('ZIP-pakettia valmistellaan jakamista varten…');preparedShare=await buildZipFile();
+ const supported=canShareZip(preparedShare);
+ $('shareReady').hidden=!supported;
+ $('shareInfo').textContent=preparedShare.name+' · '+cards.length+' korttia ja '+cards.length+' valokuvaa · '+(preparedShare.size/1024/1024).toLocaleString('fi-FI',{maximumFractionDigits:1})+' Mt';
+ $('shareStatus').textContent=supported?'Avaa jakovalikko ja valitse sähköposti, OneDrive tai muu laitteesi tarjoama sovellus.':'Tämä selain ei tue ZIP-tiedoston suoraa jakamista. Lataa ZIP ja liitä tiedosto sähköpostiin tai tallenna OneDriveen.';
+ $('shareDialog').showModal();status('ZIP-paketti on valmis.');
+});
+// A fresh button press after preparation keeps sharing available even for large batches.
+$('shareReady').onclick=async()=>{
+ if(!preparedShare||sharing)return;
+ if(!canShareZip(preparedShare)){$('shareStatus').textContent='ZIP-tiedostoa ei voi jakaa tässä selaimessa. Lataa ZIP ja jaa tiedosto laitteesi tiedostosovelluksesta.';return;}
+ sharing=true;$('shareReady').disabled=$('shareDownload').disabled=$('shareClose').disabled=true;
+ try{await navigator.share({files:[preparedShare],title:'Opiskelijakortit'});$('shareStatus').textContent='ZIP-paketti luovutettu valitulle sovellukselle. Viimeistele lähetys tai tallennus siinä.';}
+ catch(e){$('shareStatus').textContent=e.name==='AbortError'?'Jakaminen peruttiin. Voit avata jakovalikon uudelleen tai ladata ZIP-paketin.':'Jakaminen ei onnistunut tässä selaimessa. Lataa ZIP ja liitä tiedosto sähköpostiin tai tallenna OneDriveen.';}
+ finally{sharing=false;$('shareReady').disabled=$('shareDownload').disabled=$('shareClose').disabled=false;}
+};
+$('shareDownload').onclick=()=>{if(preparedShare&&!sharing){download(preparedShare,preparedShare.name);$('shareStatus').textContent='ZIP-paketti ladattu. Voit liittää sen sähköpostiin tai tallentaa OneDriveen.';}};
+$('shareClose').onclick=()=>{if(!sharing)$('shareDialog').close();};
+$('shareDialog').oncancel=e=>{if(sharing)e.preventDefault();};
+$('shareDialog').onclose=()=>{preparedShare=null;};
+$('clear').onclick=locked(async()=>{if(!confirm(`Poistetaanko kaikki ${cards.length} tallennettua korttia tältä laitteelta? Varmista, että olet ladannut tarvitsemasi kortit.`))return;await dbAction('cards','readwrite',s=>s.clear());cards=[];if(editId)newStudent();renderList();status('Korttierä poistettu. Ryhmän tiedot säilyvät.');});
+async function init(){try{await logoReady;}catch{status('Logon lataus epäonnistui. Lataa sivu uudelleen.',true);}try{db=await new Promise((resolve,reject)=>{const r=indexedDB.open('tts-opiskelijakortti',1);r.onupgradeneeded=()=>{r.result.createObjectStore('cards',{keyPath:'id'});r.result.createObjectStore('settings',{keyPath:'id'});};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});const pref=await dbAction('settings','readonly',s=>s.get('group'));if(pref)for(const id of ['group','start','end'])$(id).value=pref[id]||'';cards=await dbAction('cards','readonly',s=>s.getAll());cards.sort((a,b)=>a.created-b.created);renderList();}catch{status('Selaimen paikallinen tallennus ei ole käytettävissä. Voit ladata yksittäiset kortit PNG-tiedostoina.',true);$('save').disabled=true;}draw();if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});}
+init();

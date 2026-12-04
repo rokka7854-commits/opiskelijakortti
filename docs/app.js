@@ -39,31 +39,56 @@ let drag=null;canvas.onpointerdown=e=>{if(!rotated)return;const b=canvas.getBoun
 canvas.onpointermove=e=>{if(!drag)return;const {dw,dh}=cropGeometry();$('panX').value=dw>P.w?Math.max(0,Math.min(1,drag.px-(e.clientX-drag.x)*drag.scale/(dw-P.w))):.5;$('panY').value=dh>P.h?Math.max(0,Math.min(1,drag.py-(e.clientY-drag.y)*drag.scale/(dh-P.h))):.5;draw();};canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
 const crcTable=Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n>>>0;});
 function crc32(data){let c=0xffffffff;for(const b of data)c=crcTable[(c^b)&255]^(c>>>8);return (c^0xffffffff)>>>0;}
-function chunk(type,data){const out=new Uint8Array(data.length+12),dv=new DataView(out.buffer);dv.setUint32(0,data.length);out.set(new TextEncoder().encode(type),4);out.set(data,8);dv.setUint32(out.length-4,crc32(out.subarray(4,out.length-4)));return out;}
-async function png(){await logoReady;draw();return pngWithSize(canvas);}
-async function pngWithSize(surface){const blob=await new Promise(r=>surface.toBlob(r,'image/png'));if(!blob)throw new Error('Kuvan luonti epäonnistui.');const bytes=new Uint8Array(await blob.arrayBuffer()),phys=new Uint8Array(9),v=new DataView(phys.buffer);v.setUint32(0,20000);v.setUint32(4,20000);phys[8]=1;const parts=[bytes.slice(0,8)];let p=8;while(p<bytes.length){const len=new DataView(bytes.buffer).getUint32(p),type=new TextDecoder().decode(bytes.slice(p+4,p+8));if(type!=='pHYs')parts.push(bytes.slice(p,p+len+12));if(type==='IHDR')parts.push(chunk('pHYs',phys));p+=len+12;}return new Blob(parts,{type:'image/png'});}
-function filename(v,index=''){const clean=s=>s.normalize('NFKC').replace(/[^\p{L}\p{N}_-]+/gu,'_').replace(/^_+|_+$/g,'').slice(0,65)||'kortti';return `${index?index+'_':''}${clean(v.group)}_${clean(v.name)}.png`;}
+async function jpg(){await logoReady;draw();return jpegWithSize(canvas);}
+// Preserve the print size in the JPEG JFIF header: 508 dpi = 20 pixels/mm.
+async function jpegWithSize(surface){
+ const blob=await new Promise(resolve=>surface.toBlob(resolve,'image/jpeg',.98));
+ if(!blob)throw new Error('JPG-kuvan luonti epäonnistui.');
+ const bytes=new Uint8Array(await blob.arrayBuffer());
+ if(bytes[0]!==0xff||bytes[1]!==0xd8)throw new Error('Selain ei pystynyt luomaan JPG-kuvaa.');
+ let p=2;
+ while(p+4<=bytes.length&&bytes[p]===0xff){
+  const marker=bytes[p+1];if(marker===0xda||marker===0xd9)break;
+  const length=(bytes[p+2]<<8)|bytes[p+3];if(length<2||p+2+length>bytes.length)break;
+  if(marker===0xe0&&length>=16&&bytes[p+4]===0x4a&&bytes[p+5]===0x46&&bytes[p+6]===0x49&&bytes[p+7]===0x46&&bytes[p+8]===0){
+   bytes[p+11]=1;bytes[p+12]=bytes[p+14]=1;bytes[p+13]=bytes[p+15]=252;
+   return new Blob([bytes],{type:'image/jpeg'});
+  }
+  p+=2+length;
+ }
+ const jfif=new Uint8Array([0xff,0xe0,0,16,0x4a,0x46,0x49,0x46,0,1,1,1,1,252,1,252,0,0]);
+ return new Blob([bytes.slice(0,2),jfif,bytes.slice(2)],{type:'image/jpeg'});
+}
+// Old batches remain stored intact; convert their PNG cards when exporting.
+async function cardJpeg(card){
+ if(card.blob.type==='image/jpeg')return card.blob;
+ const img=new Image(),url=URL.createObjectURL(card.blob);
+ try{img.src=url;await img.decode();const c=document.createElement('canvas');c.width=W;c.height=H;
+ const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,W,H);x.drawImage(img,0,0,W,H);return await jpegWithSize(c);
+ }finally{URL.revokeObjectURL(url);}
+}
+function filename(v,index=''){const clean=s=>s.normalize('NFKC').replace(/[^\p{L}\p{N}_-]+/gu,'_').replace(/^_+|_+$/g,'').slice(0,65)||'kortti';return `${index?index+'_':''}${clean(v.group)}_${clean(v.name)}.jpg`;}
 function download(blob,name){const a=document.createElement('a'),url=URL.createObjectURL(blob);a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}
 function locked(fn){return async(...args)=>{if(busy)return;busy=true;const controls=[...document.querySelectorAll('button,input')],disabled=controls.map(c=>c.disabled);controls.forEach(c=>c.disabled=true);try{await fn(...args);}catch(e){status(e.message||'Toiminto epäonnistui. Yritä uudelleen.',true);}finally{controls.forEach((c,i)=>c.disabled=disabled[i]);busy=false;updateExportButtons();$('clear').disabled=!cards.length;}};}
-$('download').onclick=()=>{if(!valid())return;locked(async()=>{download(await png(),filename(values()));status('PNG-kuva ladattu.');})();};
-$('form').onsubmit=e=>{e.preventDefault();if(!valid())return;locked(async()=>{const v=values(),existing=editId,record={...v,id:editId||crypto.randomUUID(),created:Date.now(),blob:await png(),photoBlob,rotation,zoom:$('zoom').value,panX:$('panX').value,panY:$('panY').value};await dbAction('cards','readwrite',s=>s.put(record));if(existing)cards=cards.filter(c=>c.id!==existing);cards.push(record);renderList();newStudent();status(existing?'Kortin muutokset tallennettu.':`${v.name}: kortti lisätty erään. Voit lisätä seuraavan opiskelijan.`);$('name').focus();})();};
+$('download').onclick=()=>{if(!valid())return;locked(async()=>{download(await jpg(),filename(values()));status('JPG-kuva ladattu.');})();};
+$('form').onsubmit=e=>{e.preventDefault();if(!valid())return;locked(async()=>{const v=values(),existing=editId,record={...v,id:editId||crypto.randomUUID(),created:Date.now(),blob:await jpg(),photoBlob,rotation,zoom:$('zoom').value,panX:$('panX').value,panY:$('panY').value};await dbAction('cards','readwrite',s=>s.put(record));if(existing)cards=cards.filter(c=>c.id!==existing);cards.push(record);renderList();newStudent();status(existing?'Kortin muutokset tallennettu.':`${v.name}: kortti lisätty erään. Voit lisätä seuraavan opiskelijan.`);$('name').focus();})();};
 let thumbs=[];
-function renderList(){prepareExports();thumbs.forEach(URL.revokeObjectURL);thumbs=[];$('list').replaceChildren();$('count').textContent=cards.length;$('empty').hidden=!!cards.length;$('clear').disabled=!cards.length;for(const card of cards){const item=document.createElement('article');item.className='saved-card';const img=document.createElement('img'),url=URL.createObjectURL(card.blob);thumbs.push(url);img.src=url;img.alt='';const info=document.createElement('div');info.className='saved-info';const title=document.createElement('strong');title.textContent=card.name;const meta=document.createElement('p');meta.textContent=card.group;const dates=document.createElement('p');dates.textContent=study(card);info.append(title,meta,dates);for(const [label,action]of [['Muokkaa',()=>edit(card)],['PNG',()=>download(card.blob,filename(card))],['Poista',async()=>{if(!confirm(`Poistetaanko kortti: ${card.name}?`))return;await dbAction('cards','readwrite',s=>s.delete(card.id));cards=cards.filter(c=>c.id!==card.id);if(editId===card.id)newStudent();renderList();status('Kortti poistettu.');}]]){const btn=document.createElement('button');btn.className='quiet'+(label==='Poista'?' danger':'');btn.textContent=label;btn.onclick=locked(action);info.append(btn);}item.append(img,info);$('list').append(item);}}
+function renderList(){prepareExports();thumbs.forEach(URL.revokeObjectURL);thumbs=[];$('list').replaceChildren();$('count').textContent=cards.length;$('empty').hidden=!!cards.length;$('clear').disabled=!cards.length;for(const card of cards){const item=document.createElement('article');item.className='saved-card';const img=document.createElement('img'),url=URL.createObjectURL(card.blob);thumbs.push(url);img.src=url;img.alt='';const info=document.createElement('div');info.className='saved-info';const title=document.createElement('strong');title.textContent=card.name;const meta=document.createElement('p');meta.textContent=card.group;const dates=document.createElement('p');dates.textContent=study(card);info.append(title,meta,dates);for(const [label,action]of [['Muokkaa',()=>edit(card)],['JPG',async()=>download(await cardJpeg(card),filename(card))],['Poista',async()=>{if(!confirm(`Poistetaanko kortti: ${card.name}?`))return;await dbAction('cards','readwrite',s=>s.delete(card.id));cards=cards.filter(c=>c.id!==card.id);if(editId===card.id)newStudent();renderList();status('Kortti poistettu.');}]]){const btn=document.createElement('button');btn.className='quiet'+(label==='Poista'?' danger':'');btn.textContent=label;btn.onclick=locked(action);info.append(btn);}item.append(img,info);$('list').append(item);}}
 async function edit(card){if(photo||$('name').value){if(!confirm('Avataanko tallennettu kortti? Keskeneräiset opiskelijatiedot korvataan.'))return;}photoToken++;for(const id of ['name','group','start','end'])$(id).value=card[id];const img=new Image(),url=URL.createObjectURL(card.photoBlob);try{img.src=url;await img.decode();}finally{URL.revokeObjectURL(url);}photo=img;photoBlob=card.photoBlob;rotation=card.rotation;rotated=rotatedPhoto();for(const id of ['zoom','panX','panY'])$(id).value=card[id];editId=card.id;$('cropControls').hidden=false;$('save').textContent='Tallenna muutokset';canvas.style.touchAction='none';draw();prefs();status('Muokataan tallennettua korttia.');window.scrollTo({top:0,behavior:'smooth'});}
 function makeZip(files){const local=[],central=[];let offset=0;const enc=new TextEncoder();for(const file of files){const name=enc.encode(file.name),data=file.data,crc=crc32(data),h=new Uint8Array(30+name.length),d=new DataView(h.buffer);d.setUint32(0,0x04034b50,true);d.setUint16(4,20,true);d.setUint16(6,0x800,true);d.setUint16(12,0x21,true);d.setUint32(14,crc,true);d.setUint32(18,data.length,true);d.setUint32(22,data.length,true);d.setUint16(26,name.length,true);h.set(name,30);local.push(h,data);const c=new Uint8Array(46+name.length),v=new DataView(c.buffer);v.setUint32(0,0x02014b50,true);v.setUint16(4,20,true);v.setUint16(6,20,true);v.setUint16(8,0x800,true);v.setUint16(14,0x21,true);v.setUint32(16,crc,true);v.setUint32(20,data.length,true);v.setUint32(24,data.length,true);v.setUint16(28,name.length,true);v.setUint32(42,offset,true);c.set(name,46);central.push(c);offset+=h.length+data.length;}
  const size=central.reduce((a,b)=>a+b.length,0),e=new Uint8Array(22),v=new DataView(e.buffer);v.setUint32(0,0x06054b50,true);v.setUint16(8,files.length,true);v.setUint16(10,files.length,true);v.setUint32(12,size,true);v.setUint32(16,offset,true);return new Blob([...local,...central,e],{type:'application/zip'});}
 // Crop the saved print image: this also supports cards saved before photo exports were added.
-async function portraitPng(card){
+async function portraitJpeg(card){
  const img=new Image(),url=URL.createObjectURL(card.blob);
  try{img.src=url;await img.decode();const c=document.createElement('canvas');c.width=P.w;c.height=P.h;
- c.getContext('2d').drawImage(img,P.x,P.y,P.w,P.h,0,0,P.w,P.h);return await pngWithSize(c);
+ c.getContext('2d').drawImage(img,P.x,P.y,P.w,P.h,0,0,P.w,P.h);return await jpegWithSize(c);
  }finally{URL.revokeObjectURL(url);}
 }
 function portraitFilename(name,used){
  let base=name.normalize('NFC').replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g,'_').trim().replace(/[. ]+$/g,'').slice(0,100).replace(/[. ]+$/g,'')||'Opiskelija';
  if(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(base))base='_'+base;
- let candidate=base+'.png',n=2;
- while(used.has(candidate.toLocaleLowerCase('fi')))candidate=base+' ('+(n++)+').png';
+ let candidate=base+'.jpg',n=2;
+ while(used.has(candidate.toLocaleLowerCase('fi')))candidate=base+' ('+(n++)+').jpg';
  used.add(candidate.toLocaleLowerCase('fi'));return candidate;
 }
 async function buildExports(snapshot){
@@ -71,20 +96,21 @@ async function buildExports(snapshot){
  const files=[],images=[],used=new Set();
  for(let i=0;i<snapshot.length;i++){
   const card=snapshot[i];
-  files.push({name:'Kortit/'+filename(card,String(i+1).padStart(3,'0')),data:new Uint8Array(await card.blob.arrayBuffer())});
-  const portrait=await portraitPng(card),portraitName=portraitFilename(card.name,used);
+  const cardImage=await cardJpeg(card);
+  files.push({name:'Kortit/'+filename(card,String(i+1).padStart(3,'0')),data:new Uint8Array(await cardImage.arrayBuffer())});
+  const portrait=await portraitJpeg(card),portraitName=portraitFilename(card.name,used);
   files.push({name:'Kuvat/'+portraitName,data:new Uint8Array(await portrait.arrayBuffer())});
-  images.push(new File([card.blob],'Kortti_'+filename(card,String(i+1).padStart(3,'0')),{type:'image/png'}),new File([portrait],portraitName,{type:'image/png'}));
+  images.push(new File([cardImage],'Kortti_'+filename(card,String(i+1).padStart(3,'0')),{type:'image/jpeg'}),new File([portrait],portraitName,{type:'image/jpeg'}));
  }
  files.push({name:'Tulostusohje.txt',data:new TextEncoder().encode(
   'OPISKELIJAKORTTI\r\n\r\n'+
   'Kortit/: valmiit opiskelijakortit, leveys 54 mm, korkeus 85,4 mm (pysty).\r\n'+
-  'Korttien PNG: 1080 x 1708 pikseliä, 508 ppi (20 000 pikseliä/metri).\r\n'+
+  'Korttien JPG: 1080 x 1708 pikseliä, 508 ppi (20 000 pikseliä/metri).\r\n'+
   'Kuvat/: opiskelijoiden valokuvat opiskelijan nimellä, 640 x 800 pikseliä, 32 x 40 mm, 508 ppi.\r\n'+
   'Valokuvissa on täsmälleen sama rajaus ja kierto kuin tallennetuissa korteissa, ilman logoa ja tekstejä.\r\n'+
-  'Samannimisten opiskelijoiden kuvat erotetaan numerolla, esim. Maija Meikäläinen (2).png.\r\n'+
+  'Samannimisten opiskelijoiden kuvat erotetaan numerolla, esim. Maija Meikäläinen (2).jpg.\r\n'+
   'Tiedostonimissä kielletyt merkit korvataan alaviivalla.\r\n\r\n'+
-  'Sijoita korttikuva koko kortin alueelle. Tarkista mitat ohjelmassa: kaikki ohjelmat eivät lue PNG-kuvan fyysisiä mittoja. Tee koetulostus ennen koko erää. Valkoinen pohja ulottuu kuvan reunoihin; harmaata reunusta tai pyöristettyjä kulmia ei ole tulostuskuvassa.\r\n')});
+  'Sijoita korttikuva koko kortin alueelle. Tarkista mitat ohjelmassa: kaikki ohjelmat eivät lue JPG-kuvan fyysisiä mittoja. Tee koetulostus ennen koko erää. Valkoinen pohja ulottuu kuvan reunoihin; harmaata reunusta tai pyöristettyjä kulmia ei ole tulostuskuvassa.\r\n')});
  return {zip:new File([makeZip(files)],'Opiskelijakortit_'+new Date().toISOString().slice(0,10)+'.zip',{type:'application/zip'}),images};
 }
 // Prepare files when the saved batch changes, never between the tap and navigator.share.
@@ -101,7 +127,7 @@ async function prepareExports(){
   const result=await buildExports(snapshot);
   if(version!==exportVersion)return;
   preparedExport=result;
-  shareStatus('Valmis. Jaa ZIP jakaa koko paketin. Jaa kuvat jakaa kortit ja opiskelijakuvat PNG-tiedostoina.');
+  shareStatus('Valmis. Jaa ZIP jakaa koko paketin. Jaa kuvat jakaa kortit ja opiskelijakuvat JPG-tiedostoina.');
  }catch(e){if(version===exportVersion)shareStatus('Tiedostojen valmistelu epäonnistui. Yritä uudelleen avaamalla sovellus uudelleen.');}
  finally{if(version===exportVersion)updateExportButtons();}
 }
@@ -132,5 +158,6 @@ async function shareExport(kind){
 $('shareZip').onclick=()=>shareExport('zip');
 $('shareImages').onclick=()=>shareExport('images');
 $('clear').onclick=locked(async()=>{if(!confirm(`Poistetaanko kaikki ${cards.length} tallennettua korttia tältä laitteelta? Varmista, että olet ladannut tarvitsemasi kortit.`))return;await dbAction('cards','readwrite',s=>s.clear());cards=[];if(editId)newStudent();renderList();status('Korttierä poistettu. Ryhmän tiedot säilyvät.');});
-async function init(){try{await logoReady;}catch{status('Logon lataus epäonnistui. Lataa sivu uudelleen.',true);}try{db=await new Promise((resolve,reject)=>{const r=indexedDB.open('tts-opiskelijakortti',1);r.onupgradeneeded=()=>{r.result.createObjectStore('cards',{keyPath:'id'});r.result.createObjectStore('settings',{keyPath:'id'});};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});const pref=await dbAction('settings','readonly',s=>s.get('group'));if(pref)for(const id of ['group','start','end'])$(id).value=pref[id]||'';cards=await dbAction('cards','readonly',s=>s.getAll());cards.sort((a,b)=>a.created-b.created);renderList();}catch{status('Selaimen paikallinen tallennus ei ole käytettävissä. Voit ladata yksittäiset kortit PNG-tiedostoina.',true);$('save').disabled=true;}draw();if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});}
+async function init(){try{await logoReady;}catch{status('Logon lataus epäonnistui. Lataa sivu uudelleen.',true);}try{db=await new Promise((resolve,reject)=>{const r=indexedDB.open('tts-opiskelijakortti',1);r.onupgradeneeded=()=>{r.result.createObjectStore('cards',{keyPath:'id'});r.result.createObjectStore('settings',{keyPath:'id'});};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});const pref=await dbAction('settings','readonly',s=>s.get('group'));if(pref)for(const id of ['group','start','end'])$(id).value=pref[id]||'';cards=await dbAction('cards','readonly',s=>s.getAll());cards.sort((a,b)=>a.created-b.created);renderList();}catch{status('Selaimen paikallinen tallennus ei ole käytettävissä. Voit ladata yksittäiset kortit JPG-tiedostoina.',true);$('save').disabled=true;}draw();if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});}
 init();
+
